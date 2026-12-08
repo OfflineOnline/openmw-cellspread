@@ -1,0 +1,142 @@
+name: OpenMW 0.51.0 + cell-grid-spread (Windows)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  Windows:
+    runs-on: windows-2022
+    env:
+      archive: FAILEDTODOWNLOAD
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: OpenMW/openmw
+        ref: openmw-0.51.0
+        path: openmw
+
+    - uses: actions/checkout@v6
+      with:
+        path: patchrepo
+
+    - name: Apply cell-grid-spread patch
+      shell: bash
+      run: cd openmw && git apply --verbose ../patchrepo/patches/cell-grid-spread.patch
+
+    - shell: bash
+      name: Add deps version env to GITHUB_ENV, stripping comments
+      run: |
+        sed '/^\s*#/d; /^\s*$/d' "${{ github.workspace }}/openmw/CI/deps_versions.msvc.sh" >> $GITHUB_ENV
+
+    - name: Create directories for dependencies
+      run: |
+        mkdir -p ${{ github.workspace }}/openmw/deps
+        mkdir -p ${{ github.workspace }}/openmw/deps/Qt
+
+    - name: Download prebuilt vcpkg packages
+      working-directory: ${{ github.workspace }}/openmw/deps
+      run: |
+        $MANIFEST = "vcpkg-x64-windows-2022-${{ env.VCPKG_TAG }}-manifest.txt"
+        curl --fail --retry 3 -L -o "$MANIFEST" "https://gitlab.com/OpenMW/openmw-deps/-/raw/main/windows/$MANIFEST"
+        $lines = Get-Content "$MANIFEST"
+        $URL = $lines[0]
+        $split = -split $lines[1]
+        $HASH = $split[0]
+        $FILE = $split[1]
+        curl --fail --retry 3 -L -o "$FILE" "$URL"
+        $filehash = Get-FileHash "$FILE" -Algorithm SHA512
+        if ( $filehash.hash -ne "$HASH" ) {
+          exit 1
+        }
+        echo "archive=$FILE" >> $env:GITHUB_ENV
+
+    - name: Extract archived prebuilt vcpkg packages
+      working-directory: ${{ github.workspace }}/openmw/deps
+      run: 7z x -y -ovcpkg-x64-windows-2022-${{ env.VCPKG_TAG }} $env:archive
+
+    - name: Cache Qt
+      id: qt-cache
+      uses: actions/cache@v5
+      with:
+        path: ${{ github.workspace }}/openmw/deps/Qt/${{ env.QT_VER }}/msvc2019_64
+        key: qt-cache-${{ env.QT_VER }}-msvc2019_64-v1
+
+    - name: Download aqt
+      if: steps.qt-cache.outputs.cache-hit != 'true'
+      working-directory: ${{ github.workspace }}/openmw/deps/Qt
+      run: >
+        curl --fail --retry 3 -L
+        -o aqt_x64.exe
+        https://github.com/miurahr/aqtinstall/releases/download/v3.1.15/aqt_x64.exe
+
+    - name: Install Qt with aqt
+      if: steps.qt-cache.outputs.cache-hit != 'true'
+      working-directory: ${{ github.workspace }}/openmw/deps/Qt
+      run: .\aqt_x64.exe install-qt windows desktop ${{ env.QT_VER }} win64_msvc2019_64
+
+    - uses: ilammy/msvc-dev-cmd@v1
+
+    - uses: seanmiddleditch/gha-setup-ninja@master
+
+    - name: Configure OpenMW
+      run: >
+        cmake
+        -S ${{ github.workspace }}/openmw
+        -B ${{ github.workspace }}/openmw/build
+        -G Ninja
+        -D CMAKE_BUILD_TYPE=RelWithDebInfo
+        -D CMAKE_TOOLCHAIN_FILE='${{ github.workspace }}/openmw/deps/vcpkg-x64-windows-2022-${{ env.VCPKG_TAG }}/scripts/buildsystems/vcpkg.cmake'
+        -D CMAKE_PREFIX_PATH='${{ github.workspace }}/openmw/deps/Qt/${{ env.QT_VER }}/msvc2019_64'
+        
+        
+        -D LuaJit_INCLUDE_DIR='${{ github.workspace }}/openmw/deps/vcpkg-x64-windows-2022-${{ env.VCPKG_TAG }}/installed/x64-windows/include/luajit'
+        -D LuaJit_LIBRARY='${{ github.workspace }}/openmw/deps/vcpkg-x64-windows-2022-${{ env.VCPKG_TAG }}/installed/x64-windows/lib/lua51.lib'
+        -D BUILD_BENCHMARKS=OFF
+        -D BUILD_COMPONENTS_TESTS=OFF
+        -D BUILD_OPENMW_TESTS=OFF
+        -D BUILD_OPENCS_TESTS=OFF
+        -D OPENMW_USE_SYSTEM_SQLITE3=OFF
+        -D OPENMW_USE_SYSTEM_YAML_CPP=OFF
+        -D OPENMW_LTO_BUILD=ON
+        
+        -D CMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+    - name: Build OpenMW
+      run: cmake --build ${{ github.workspace }}/openmw/build
+
+    - name: Copy missing DLLs
+      run: |
+        cp ${{ github.workspace }}/openmw/deps/vcpkg-x64-windows-2022-${{ env.VCPKG_TAG }}/installed/x64-windows/bin/Release/MyGUIEngine.dll ${{ github.workspace }}/openmw/build
+        cp -Filter *.dll -Recurse ${{ github.workspace }}/openmw/deps/vcpkg-x64-windows-2022-${{ env.VCPKG_TAG }}/installed/x64-windows/bin/osgPlugins-3.6.5 ${{ github.workspace }}/openmw/build
+        cp ${{ github.workspace }}/openmw/deps/vcpkg-x64-windows-2022-${{ env.VCPKG_TAG }}/installed/x64-windows/bin/*.dll ${{ github.workspace }}/openmw/build
+
+    - name: Copy Qt DLLs
+      working-directory: ${{ github.workspace }}/openmw/deps/Qt/${{ env.QT_VER }}/msvc2019_64
+      run: |
+        cp bin/Qt6Core.dll ${{ github.workspace }}/openmw/build
+        cp bin/Qt6Gui.dll ${{ github.workspace }}/openmw/build
+        cp bin/Qt6Network.dll ${{ github.workspace }}/openmw/build
+        cp bin/Qt6OpenGL.dll ${{ github.workspace }}/openmw/build
+        cp bin/Qt6OpenGLWidgets.dll ${{ github.workspace }}/openmw/build
+        cp bin/Qt6Widgets.dll ${{ github.workspace }}/openmw/build
+        cp bin/Qt6Svg.dll ${{ github.workspace }}/openmw/build
+        mkdir ${{ github.workspace }}/openmw/build/styles
+        cp plugins/styles/qwindowsvistastyle.dll ${{ github.workspace }}/openmw/build/styles
+        mkdir ${{ github.workspace }}/openmw/build/platforms
+        cp plugins/platforms/qwindows.dll ${{ github.workspace }}/openmw/build/platforms
+        mkdir ${{ github.workspace }}/openmw/build/imageformats
+        cp plugins/imageformats/qsvg.dll ${{ github.workspace }}/openmw/build/imageformats
+        mkdir ${{ github.workspace }}/openmw/build/iconengines
+        cp plugins/iconengines/qsvgicon.dll ${{ github.workspace }}/openmw/build/iconengines
+
+    - name: Package
+      shell: pwsh
+      run: |
+        $b = "${{ github.workspace }}/openmw/build"
+        Get-ChildItem $b -Recurse -Include *.pdb,*.ilk,*.obj,*.lib,*.exp | Remove-Item -Force -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force "$b/CMakeFiles","$b/apps","$b/components","$b/extern" -ErrorAction SilentlyContinue
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: openmw-0.51.0-cellspread-win64
+        path: ${{ github.workspace }}/openmw/build
