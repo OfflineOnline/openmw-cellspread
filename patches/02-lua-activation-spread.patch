@@ -1,0 +1,286 @@
+Spread the Lua activation of the objects of spread-loaded cells over the following frames, and make the
+cell spreading switchable with environment variables for testing.
+
+With 01-cell-grid-spread a walking grid change loads one cell per frame. Each of those frames still pays
+the Lua start of every object in that cell at once (creating the local scripts of every actor, onInit,
+onActive and the global onObjectActive / onActorActive handlers). In a heavily modded load order
+(NEMAS, about 50 local scripts per NPC) that is still 80-150 ms per cell frame.
+
+Objects added while Scene loads a spread cell are now queued in LuaManager instead of being activated
+at once. LuaManager::synchronizedUpdate activates them a few per frame (a budget in units: an actor
+costs OPENMW_LUA_SPREAD_ACTOR_COST, any other object 1). An object removed from the scene before its
+turn is dropped from the queue; LuaManager::clear empties it. Objects added any other way (teleports,
+loading a game, interiors, objects placed by scripts) are activated at once as before.
+
+Environment variables, read once at the first grid change (see cellspreadconfig.hpp):
+  OPENMW_CELL_SPREAD=0            original behaviour, no spreading at all
+  OPENMW_CELL_SPREAD_GAP=N        frames between two spread cell steps (default 1)
+  OPENMW_LUA_SPREAD_UNITS=N       Lua activation budget per frame (default 24, 0 = off)
+  OPENMW_LUA_SPREAD_ACTOR_COST=N  units per actor (default 8)
+
+diff --git a/apps/openmw/mwbase/luamanager.hpp b/apps/openmw/mwbase/luamanager.hpp
+index bddfc30..38f7a49 100644
+--- a/apps/openmw/mwbase/luamanager.hpp
++++ b/apps/openmw/mwbase/luamanager.hpp
+@@ -70,6 +70,8 @@ namespace MWBase
+         virtual void noGame() = 0;
+         virtual void objectAddedToScene(const MWWorld::Ptr& ptr) = 0;
+         virtual void objectRemovedFromScene(const MWWorld::Ptr& ptr) = 0;
++        // While set, objects added to the scene are activated for Lua over the next frames (cell spreading).
++        virtual void setDeferObjectActivation(bool defer) = 0;
+         virtual void objectTeleported(const MWWorld::Ptr& ptr) = 0;
+         virtual void itemConsumed(const MWWorld::Ptr& consumable, const MWWorld::Ptr& actor) = 0;
+         virtual void objectActivated(const MWWorld::Ptr& object, const MWWorld::Ptr& actor) = 0;
+diff --git a/apps/openmw/mwlua/luamanagerimp.cpp b/apps/openmw/mwlua/luamanagerimp.cpp
+index c9c3934..cd4d6fa 100644
+--- a/apps/openmw/mwlua/luamanagerimp.cpp
++++ b/apps/openmw/mwlua/luamanagerimp.cpp
+@@ -31,6 +31,8 @@
+ #include "../mwworld/datetimemanager.hpp"
+ #include "../mwworld/esmstore.hpp"
+ #include "../mwworld/player.hpp"
++#include "../mwworld/cellspreadconfig.hpp"
++#include "../mwworld/class.hpp"
+ #include "../mwworld/ptr.hpp"
+ #include "../mwworld/scene.hpp"
+ #include "../mwworld/worldmodel.hpp"
+@@ -306,6 +308,8 @@ namespace MWLua
+ 
+     void LuaManager::synchronizedUpdate()
+     {
++        if (!mPlayer.isEmpty())
++            activatePendingObjects();
+         mLua.protectedCall([&](LuaUtil::LuaView&) { synchronizedUpdateUnsafe(); });
+     }
+ 
+@@ -388,6 +392,8 @@ namespace MWLua
+         mUiResourceManager.clear();
+         MWBase::Environment::get().getWorld()->getPostProcessor()->disableDynamicShaders();
+         mActiveLocalScripts.clear();
++        mPendingActivations.clear();
++        mPendingActivationRefs.clear();
+         mLuaEvents.clear();
+         mEngineEvents.clear();
+         mInputEvents.clear();
+@@ -626,6 +632,39 @@ namespace MWLua
+     }
+ 
+     void LuaManager::objectAddedToScene(const MWWorld::Ptr& ptr)
++    {
++        if (mDeferObjectActivation && MWWorld::CellSpread::get().mLuaUnits > 0 && !(ptr == mPlayer))
++        {
++            if (mPendingActivationRefs.insert(ptr.mRef).second)
++                mPendingActivations.push_back(ptr);
++            return;
++        }
++        if (mPendingActivationRefs.erase(ptr.mRef) > 0)
++            std::erase_if(mPendingActivations, [&](const MWWorld::Ptr& p) { return p.mRef == ptr.mRef; });
++        activateObject(ptr);
++    }
++
++    void LuaManager::activatePendingObjects()
++    {
++        if (mPendingActivations.empty())
++            return;
++        const MWWorld::CellSpread::Config& config = MWWorld::CellSpread::get();
++        MWWorld::Scene* scene = MWBase::Environment::get().getWorldScene();
++        int units = 0;
++        while (!mPendingActivations.empty() && units < config.mLuaUnits)
++        {
++            const MWWorld::Ptr ptr = mPendingActivations.front();
++            mPendingActivations.pop_front();
++            if (mPendingActivationRefs.erase(ptr.mRef) == 0)
++                continue; // removed from the scene while waiting
++            if (ptr.mRef->isDeleted() || !ptr.isInCell() || !scene->isCellActive(*ptr.getCell()))
++                continue;
++            activateObject(ptr);
++            units += ptr.getClass().isActor() ? config.mActorCost : 1;
++        }
++    }
++
++    void LuaManager::activateObject(const MWWorld::Ptr& ptr)
+     {
+         mObjectLists.objectAddedToScene(ptr); // assigns generated RefNum if it is not set yet.
+         mEngineEvents.addToQueue(EngineEvents::OnActive{ getId(ptr) });
+@@ -647,6 +686,8 @@ namespace MWLua
+ 
+     void LuaManager::objectRemovedFromScene(const MWWorld::Ptr& ptr)
+     {
++        if (mPendingActivationRefs.erase(ptr.mRef) > 0)
++            return; // never activated, nothing to undo (its queue entry is skipped later)
+         mObjectLists.objectRemovedFromScene(ptr);
+         LocalScripts* localScripts = ptr.getRefData().getLuaScripts();
+         if (localScripts)
+diff --git a/apps/openmw/mwlua/luamanagerimp.hpp b/apps/openmw/mwlua/luamanagerimp.hpp
+index c1fe00d..290ca92 100644
+--- a/apps/openmw/mwlua/luamanagerimp.hpp
++++ b/apps/openmw/mwlua/luamanagerimp.hpp
+@@ -1,9 +1,11 @@
+ #ifndef MWLUA_LUAMANAGERIMP_H
+ #define MWLUA_LUAMANAGERIMP_H
+ 
++#include <deque>
+ #include <filesystem>
+ #include <map>
+ #include <set>
++#include <unordered_set>
+ 
+ #include <osg/Stats>
+ 
+@@ -79,6 +81,7 @@ namespace MWLua
+         void noGame() override;
+         void objectAddedToScene(const MWWorld::Ptr& ptr) override;
+         void objectRemovedFromScene(const MWWorld::Ptr& ptr) override;
++        void setDeferObjectActivation(bool defer) override { mDeferObjectActivation = defer; }
+         void inputEvent(const InputEvent& event) override;
+         void itemConsumed(const MWWorld::Ptr& consumable, const MWWorld::Ptr& actor) override
+         {
+@@ -189,6 +192,8 @@ namespace MWLua
+             std::optional<LuaUtil::ScriptIdsWithInitializationData> autoStartConf = std::nullopt);
+         void reloadAllScriptsImpl();
+         void synchronizedUpdateUnsafe();
++        void activateObject(const MWWorld::Ptr& ptr);
++        void activatePendingObjects();
+ 
+         bool mInitialized = false;
+         bool mGlobalScriptsStarted = false;
+@@ -210,6 +215,11 @@ namespace MWLua
+         std::vector<LuaUtil::ScriptsContainerWeakPtr> mQueuedAutoStartedScripts;
+         ObjectLists mObjectLists;
+ 
++        // Cell spreading: objects of spread-loaded cells wait here and are activated a few per frame.
++        bool mDeferObjectActivation = false;
++        std::deque<MWWorld::Ptr> mPendingActivations;
++        std::unordered_set<const MWWorld::LiveCellRefBase*> mPendingActivationRefs;
++
+         MWWorld::Ptr mPlayer;
+ 
+         LuaEvents mLuaEvents{ mGlobalScripts, mMenuScripts };
+diff --git a/apps/openmw/mwworld/cellspreadconfig.hpp b/apps/openmw/mwworld/cellspreadconfig.hpp
+new file mode 100644
+index 0000000..c1c321f
+--- /dev/null
++++ b/apps/openmw/mwworld/cellspreadconfig.hpp
+@@ -0,0 +1,53 @@
++#ifndef OPENMW_MWWORLD_CELLSPREADCONFIG_H
++#define OPENMW_MWWORLD_CELLSPREADCONFIG_H
++
++#include <algorithm>
++#include <cstdlib>
++
++#include <components/debug/debuglog.hpp>
++
++// Test switches for the cell change spreading, read once from environment variables:
++//   OPENMW_CELL_SPREAD            1 = load/unload the cells of a walking grid change over the next frames (default),
++//                                 0 = original behaviour (all at once behind the loading screen)
++//   OPENMW_CELL_SPREAD_GAP        frames between two spread cell steps (default 1 = every frame)
++//   OPENMW_LUA_SPREAD_UNITS       Lua activation budget per frame for objects of spread-loaded cells
++//                                 (0 = activate them at once as before; default 24)
++//   OPENMW_LUA_SPREAD_ACTOR_COST  budget units an actor costs (default 8, any other object costs 1)
++namespace MWWorld::CellSpread
++{
++    inline int envInt(const char* name, int fallback)
++    {
++        const char* value = std::getenv(name);
++        if (value == nullptr || *value == '\0')
++            return fallback;
++        char* end = nullptr;
++        const long result = std::strtol(value, &end, 10);
++        if (end == value)
++            return fallback;
++        return static_cast<int>(result);
++    }
++
++    struct Config
++    {
++        bool mCellSpread;
++        int mCellGap;
++        int mLuaUnits;
++        int mActorCost;
++    };
++
++    inline const Config& get()
++    {
++        static const Config config = [] {
++            Config c{ envInt("OPENMW_CELL_SPREAD", 1) != 0, std::max(1, envInt("OPENMW_CELL_SPREAD_GAP", 1)),
++                std::max(0, envInt("OPENMW_LUA_SPREAD_UNITS", 24)),
++                std::max(1, envInt("OPENMW_LUA_SPREAD_ACTOR_COST", 8)) };
++            Log(Debug::Info) << "cellspread: cell spread " << (c.mCellSpread ? "on" : "off") << ", gap "
++                             << c.mCellGap << " frame(s), Lua activation units per frame " << c.mLuaUnits
++                             << ", actor cost " << c.mActorCost;
++            return c;
++        }();
++        return config;
++    }
++}
++
++#endif
+diff --git a/apps/openmw/mwworld/scene.cpp b/apps/openmw/mwworld/scene.cpp
+index af1ec77..15bef61 100644
+--- a/apps/openmw/mwworld/scene.cpp
++++ b/apps/openmw/mwworld/scene.cpp
+@@ -44,6 +44,7 @@
+ #include "../mwworld/actionteleport.hpp"
+ 
+ #include "cellpreloader.hpp"
++#include "cellspreadconfig.hpp"
+ #include "cellstore.hpp"
+ #include "cellvisitors.hpp"
+ #include "class.hpp"
+@@ -352,7 +353,7 @@ namespace MWWorld
+         if (mChangeCellGridRequest.has_value())
+         {
+             changeCellGrid(mChangeCellGridRequest->mPosition, mChangeCellGridRequest->mCellIndex,
+-                mChangeCellGridRequest->mChangeEvent, true);
++                mChangeCellGridRequest->mChangeEvent, CellSpread::get().mCellSpread);
+             mChangeCellGridRequest.reset();
+         }
+         else
+@@ -365,7 +366,13 @@ namespace MWWorld
+     void Scene::processPendingCellChange()
+     {
+         if (mPendingCellLoads.empty() && mPendingCellUnloads.empty())
++        {
++            mPendingCellGapCounter = 0;
++            return;
++        }
++        if (++mPendingCellGapCounter < CellSpread::get().mCellGap)
+             return;
++        mPendingCellGapCounter = 0;
+ 
+         const osg::Vec3f pos = mWorld.getPlayerPtr().getRefData().getPosition().asVec3();
+         auto navigatorUpdateGuard = mNavigator.makeUpdateGuard();
+@@ -375,8 +382,21 @@ namespace MWWorld
+             const ESM::ExteriorCellLocation index = mPendingCellLoads.front();
+             mPendingCellLoads.erase(mPendingCellLoads.begin());
+             if (!isCellInCollection(index, mActiveCells))
++            {
++                // The objects of this cell are a cell or more away: let Lua activate them over the next frames.
++                struct DeferGuard
++                {
++                    MWBase::LuaManager* mLua;
++                    explicit DeferGuard(MWBase::LuaManager* lua)
++                        : mLua(lua)
++                    {
++                        mLua->setDeferObjectActivation(true);
++                    }
++                    ~DeferGuard() { mLua->setDeferObjectActivation(false); }
++                } deferGuard(MWBase::Environment::get().getLuaManager());
+                 loadCell(mWorld.getWorldModel().getExterior(index), nullptr, mPendingCellRespawn, pos,
+                     navigatorUpdateGuard.get());
++            }
+         }
+         else
+         {
+diff --git a/apps/openmw/mwworld/scene.hpp b/apps/openmw/mwworld/scene.hpp
+index fe9d8ef..c31c4cf 100644
+--- a/apps/openmw/mwworld/scene.hpp
++++ b/apps/openmw/mwworld/scene.hpp
+@@ -120,6 +120,7 @@ namespace MWWorld
+         std::vector<ESM::ExteriorCellLocation> mPendingCellLoads;
+         std::vector<CellStore*> mPendingCellUnloads;
+         bool mPendingCellRespawn = false;
++        int mPendingCellGapCounter = 0;
+ 
+         void processPendingCellChange();
+         void clearPendingCellChange();

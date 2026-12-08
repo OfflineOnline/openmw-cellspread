@@ -19,9 +19,11 @@ jobs:
       with:
         path: patchrepo
 
-    - name: Apply cell-grid-spread patch
+    - name: Apply the patches (patches/*.patch in name order)
       shell: bash
-      run: cd openmw && git apply --verbose ../patchrepo/patches/cell-grid-spread.patch
+      run: |
+        cd openmw
+        for p in ../patchrepo/patches/*.patch; do git apply --verbose "$p"; done
 
     - shell: bash
       name: Add deps version env to GITHUB_ENV, stripping comments
@@ -147,5 +149,5 @@ jobs:
 
     - uses: actions/upload-artifact@v4
       with:
-        name: openmw-0.51.0-cellspread-win64
+        name: openmw-0.51.0-cellspread-v2-win64
         path: ${{ github.workspace }}/openmw/build
